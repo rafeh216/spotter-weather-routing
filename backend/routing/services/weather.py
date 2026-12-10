@@ -1,0 +1,288 @@
+from datetime import datetime, timedelta, timezone
+import requests
+
+OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast'
+WEATHER_TIMEOUT_SECONDS = 12
+BATCH_SIZE = 50
+HOURLY_VARIABLES = 'wind_speed_10m,precipitation,rain,snowfall'
+FORECAST_HORIZON_HOURS = 48
+
+
+def _unavailable_weather(reason):
+    return {
+        'weather_status': 'unavailable',
+        'weather_unavailable_reason': reason,
+        'weather': {
+            'wind_speed_mph': None,
+            'precipitation_in_per_hour': None,
+            'rain_in_per_hour': None,
+            'snowfall_in_per_hour': None,
+            'forecast_time': None,
+        },
+    }
+
+
+def _convert_wind_to_mph(value, unit):
+    if value is None:
+        return None
+    normalized = (unit or '').lower()
+    if normalized in ('mph', 'mp/h'):
+        return round(float(value), 2)
+    if normalized in ('m/s', 'ms-1'):
+        return round(float(value) * 2.23694, 2)
+    if normalized in ('kn', 'knots'):
+        return round(float(value) * 1.15078, 2)
+    return round(float(value) * 0.621371, 2)
+
+
+def _convert_precip_to_inches(value, unit):
+    if value is None:
+        return None
+    normalized = (unit or '').lower()
+    if normalized in ('inch', 'in', 'inches'):
+        return round(float(value), 3)
+    if normalized == 'cm':
+        return round(float(value) / 2.54, 3)
+    return round(float(value) / 25.4, 3)
+
+
+def _nearest_utc_hour(dt):
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt_utc = dt.astimezone(timezone.utc)
+    return (dt_utc + timedelta(minutes=30)).replace(
+        minute=0, second=0, microsecond=0
+    )
+
+
+def _nearest_utc_hour_key(iso_datetime_str):
+    rounded = _nearest_utc_hour(datetime.fromisoformat(iso_datetime_str))
+    return rounded.strftime('%Y-%m-%dT%H:00'), rounded.isoformat()
+
+
+def _fetch_open_meteo_batch(coords_batch):
+    latitudes = ','.join(str(lat) for lat, _ in coords_batch)
+    longitudes = ','.join(str(lon) for _, lon in coords_batch)
+
+    try:
+        response = requests.get(
+            OPEN_METEO_URL,
+            params={
+                'latitude': latitudes,
+                'longitude': longitudes,
+                'hourly': HOURLY_VARIABLES,
+                'timezone': 'UTC',
+                'forecast_days': 16,
+            },
+            timeout=WEATHER_TIMEOUT_SECONDS,
+        )
+    except requests.Timeout:
+        return None, 'Weather service timed out while contacting Open-Meteo.'
+    except requests.RequestException:
+        return None, 'Unable to reach Open-Meteo weather service.'
+
+    if response.status_code != 200:
+        return None, f'Open-Meteo weather service returned HTTP {response.status_code}.'
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, 'Open-Meteo returned an invalid JSON response.'
+
+    if isinstance(payload, dict) and payload.get('error'):
+        return None, payload.get('reason') or 'Open-Meteo rejected the forecast request.'
+
+    if isinstance(payload, dict):
+        items = [payload]
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return None, 'Open-Meteo returned an unexpected response structure.'
+
+    if len(items) != len(coords_batch):
+        return None, 'Open-Meteo response count did not match requested coordinates.'
+
+    return items, None
+
+
+def _build_hourly_lookup(forecast_item):
+    hourly = forecast_item.get('hourly')
+    units = forecast_item.get('hourly_units') or {}
+    if not isinstance(hourly, dict):
+        return None, None, 'Open-Meteo response did not include hourly forecast data.'
+
+    times = hourly.get('time') or []
+    if not times:
+        return None, None, 'No hourly forecast timestamps were returned by Open-Meteo.'
+
+    time_index = {t: idx for idx, t in enumerate(times)}
+    return {'hourly': hourly, 'units': units, 'time_index': time_index}, units, None
+
+
+def _extract_metrics_at_key(lookup, hour_key):
+    idx = lookup['time_index'].get(hour_key)
+    if idx is None:
+        return None, 'Estimated time is outside Open-Meteo available forecast window.'
+
+    hourly = lookup['hourly']
+    units = lookup['units']
+
+    wind_values = hourly.get('wind_speed_10m') or []
+    precip_values = hourly.get('precipitation') or []
+    rain_values = hourly.get('rain') or []
+    snow_values = hourly.get('snowfall') or []
+
+    wind_raw = wind_values[idx] if idx < len(wind_values) else None
+    precip_raw = precip_values[idx] if idx < len(precip_values) else None
+    rain_raw = rain_values[idx] if idx < len(rain_values) else None
+    snow_raw = snow_values[idx] if idx < len(snow_values) else None
+
+    if all(v is None for v in (wind_raw, precip_raw, rain_raw, snow_raw)):
+        return None, 'Forecast values are missing for the requested hour.'
+
+    return {
+        'wind_speed_mph': _convert_wind_to_mph(
+            wind_raw, units.get('wind_speed_10m')
+        ),
+        'precipitation_in_per_hour': _convert_precip_to_inches(
+            precip_raw, units.get('precipitation')
+        ),
+        'rain_in_per_hour': _convert_precip_to_inches(
+            rain_raw, units.get('rain')
+        ),
+        'snowfall_in_per_hour': _convert_precip_to_inches(
+            snow_raw, units.get('snowfall')
+        ),
+    }, None
+
+
+def _extract_hour_weather(forecast_item, arrival_iso):
+    lookup, _, error_reason = _build_hourly_lookup(forecast_item)
+    if error_reason:
+        return _unavailable_weather(error_reason)
+
+    hour_key, hour_iso = _nearest_utc_hour_key(arrival_iso)
+    metrics, extract_error = _extract_metrics_at_key(lookup, hour_key)
+    if extract_error:
+        return _unavailable_weather(extract_error)
+
+    return {
+        'weather_status': 'available',
+        'weather_unavailable_reason': None,
+        'weather': {
+            **metrics,
+            'forecast_time': hour_iso,
+        },
+    }
+
+
+def _extract_48h_series(forecast_item, departure_dt, error_reason=None):
+    if departure_dt.tzinfo is None:
+        departure_dt = departure_dt.replace(tzinfo=timezone.utc)
+
+    departure_tz = departure_dt.tzinfo
+    base_utc_hour = _nearest_utc_hour(departure_dt)
+
+    lookup = None
+    if forecast_item is not None and error_reason is None:
+        lookup, _, lookup_err = _build_hourly_lookup(forecast_item)
+        if lookup_err:
+            error_reason = lookup_err
+
+    series = []
+    for offset in range(FORECAST_HORIZON_HOURS + 1):
+        target_utc = base_utc_hour + timedelta(hours=offset)
+        target_local = target_utc.astimezone(departure_tz)
+        hour_key = target_utc.strftime('%Y-%m-%dT%H:00')
+
+        if error_reason or lookup is None:
+            series.append({
+                'forecast_hour_offset': offset,
+                'forecast_time': target_local.isoformat(),
+                'weather_status': 'unavailable',
+                'weather_unavailable_reason': error_reason or 'Forecast unavailable.',
+                'wind_speed_mph': None,
+                'precipitation_in_per_hour': None,
+                'rain_in_per_hour': None,
+                'snowfall_in_per_hour': None,
+            })
+            continue
+
+        metrics, extract_err = _extract_metrics_at_key(lookup, hour_key)
+        if extract_err:
+            series.append({
+                'forecast_hour_offset': offset,
+                'forecast_time': target_local.isoformat(),
+                'weather_status': 'unavailable',
+                'weather_unavailable_reason': extract_err,
+                'wind_speed_mph': None,
+                'precipitation_in_per_hour': None,
+                'rain_in_per_hour': None,
+                'snowfall_in_per_hour': None,
+            })
+        else:
+            series.append({
+                'forecast_hour_offset': offset,
+                'forecast_time': target_local.isoformat(),
+                'weather_status': 'available',
+                'weather_unavailable_reason': None,
+                **metrics,
+            })
+
+    return series
+
+
+def enrich_routes_with_weather(routes, departure_dt=None):
+    coord_cache = {}
+    unique_coords = []
+
+    for route in routes:
+        for cp in route.get('checkpoints', []):
+            key = (round(cp['latitude'], 3), round(cp['longitude'], 3))
+            if key not in coord_cache:
+                coord_cache[key] = None
+                unique_coords.append(key)
+
+    batch_errors = {}
+    for start in range(0, len(unique_coords), BATCH_SIZE):
+        batch = unique_coords[start:start + BATCH_SIZE]
+        items, error_reason = _fetch_open_meteo_batch(batch)
+        if error_reason:
+            for key in batch:
+                batch_errors[key] = error_reason
+        else:
+            for key, item in zip(batch, items):
+                coord_cache[key] = item
+
+    for route in routes:
+        enriched_checkpoints = []
+        for cp in route.get('checkpoints', []):
+            key = (round(cp['latitude'], 3), round(cp['longitude'], 3))
+            item = coord_cache.get(key)
+            err = batch_errors.get(key)
+
+            if err:
+                weather_payload = _unavailable_weather(err)
+            elif item is None:
+                weather_payload = _unavailable_weather(
+                    'Weather forecast could not be retrieved for this location.'
+                )
+            else:
+                weather_payload = _extract_hour_weather(
+                    item, cp['estimated_arrival_datetime']
+                )
+
+            forecast_series = (
+                _extract_48h_series(item, departure_dt, error_reason=err)
+                if departure_dt is not None
+                else []
+            )
+
+            enriched_checkpoints.append({
+                **cp,
+                **weather_payload,
+                'weather_forecast': forecast_series,
+            })
+        route['checkpoints'] = enriched_checkpoints
+
+    return routes
