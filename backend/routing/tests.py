@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock, patch
 from django.test import SimpleTestCase
 from routing.serializers import AnalyzeRoutesRequestSerializer, RouteRequestSerializer
 from routing.services.recommendation import select_recommended_route
@@ -9,7 +10,7 @@ from routing.services.risk import (
     classify_wind_risk,
     evaluate_checkpoint_risk,
 )
-from routing.services.weather import _extract_48h_series
+from routing.services.weather import _extract_48h_series, enrich_routes_with_weather
 
 
 def make_checkpoint(
@@ -345,3 +346,97 @@ class ForecastSeriesTests(SimpleTestCase):
         self.assertEqual(evaluated['weather_forecast'][0]['risk_level'], 'low')
         self.assertEqual(evaluated['weather_forecast'][1]['risk_level'], 'no_travel')
         self.assertEqual(evaluated['weather_forecast'][2]['risk_level'], 'unavailable')
+
+
+class WeatherBatchingTests(SimpleTestCase):
+    def _make_sample_route(self, route_id, count, dep_dt):
+        cps = []
+        for i in range(count):
+            eta = dep_dt + timedelta(minutes=i * 15)
+            cps.append({
+                'checkpoint_id': f'{route_id}-cp-{i + 1}',
+                'sequence': i + 1,
+                'latitude': round(39.0 + i * 0.05, 4),
+                'longitude': round(-82.0 + i * 0.05, 4),
+                'distance_from_origin_miles': float(i * 10),
+                'distance_to_destination_miles': float((count - 1 - i) * 10),
+                'estimated_arrival_datetime': eta.isoformat(),
+                'minutes_after_departure': float(i * 15),
+            })
+        return {'id': route_id, 'name': route_id, 'checkpoints': cps}
+
+    def _mock_open_meteo_response(self, count, status_code=200):
+        resp = Mock()
+        resp.status_code = status_code
+        resp.text = 'rate limited' if status_code != 200 else ''
+        if status_code == 200:
+            now_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+            times = [(now_hour + timedelta(hours=h)).strftime('%Y-%m-%dT%H:00') for h in range(120)]
+            item = {
+                'hourly_units': {
+                    'wind_speed_10m': 'km/h',
+                    'precipitation': 'mm',
+                    'rain': 'mm',
+                    'snowfall': 'cm',
+                },
+                'hourly': {
+                    'time': times,
+                    'wind_speed_10m': [20.0] * len(times),
+                    'precipitation': [0.0] * len(times),
+                    'rain': [0.0] * len(times),
+                    'snowfall': [0.0] * len(times),
+                },
+            }
+            resp.json.return_value = item if count == 1 else [item] * count
+        return resp
+
+    @patch('routing.services.weather.time.sleep')
+    @patch('routing.services.weather.requests.get')
+    def test_more_than_50_checkpoints_and_partial_batch_failure(self, mock_get, mock_sleep):
+        dep_dt = datetime.now(timezone.utc) + timedelta(hours=2)
+        route = self._make_sample_route('route-1', 55, dep_dt)
+
+        def side_effect(url, params=None, timeout=None):
+            lat_count = len(params['latitude'].split(','))
+            if mock_get.call_count == 1:
+                return self._mock_open_meteo_response(lat_count, status_code=200)
+            return self._mock_open_meteo_response(lat_count, status_code=503)
+
+        mock_get.side_effect = side_effect
+        enrich_routes_with_weather([route], departure_dt=dep_dt)
+
+        cps = route['checkpoints']
+        self.assertEqual(len(cps), 55)
+        self.assertEqual(cps[0]['weather_status'], 'available')
+        self.assertEqual(cps[24]['weather_status'], 'available')
+        self.assertEqual(cps[25]['weather_status'], 'unavailable')
+        self.assertIn('503', cps[25]['weather_unavailable_reason'])
+
+    @patch('routing.services.weather.time.sleep')
+    @patch('routing.services.weather.requests.get')
+    def test_retry_succeeds_after_429(self, mock_get, mock_sleep):
+        dep_dt = datetime.now(timezone.utc) + timedelta(hours=2)
+        route = self._make_sample_route('route-1', 5, dep_dt)
+
+        mock_get.side_effect = [
+            self._mock_open_meteo_response(5, status_code=429),
+            self._mock_open_meteo_response(5, status_code=200),
+        ]
+        enrich_routes_with_weather([route], departure_dt=dep_dt)
+        self.assertTrue(all(cp['weather_status'] == 'available' for cp in route['checkpoints']))
+
+    @patch('routing.services.weather.time.sleep')
+    @patch('routing.services.weather.requests.get')
+    def test_complete_api_failure_marks_all_unavailable(self, mock_get, mock_sleep):
+        dep_dt = datetime.now(timezone.utc) + timedelta(hours=2)
+        routes = [
+            self._make_sample_route('route-1', 10, dep_dt),
+            self._make_sample_route('route-2', 10, dep_dt),
+        ]
+        mock_get.return_value = self._mock_open_meteo_response(20, status_code=502)
+        enrich_routes_with_weather(routes, departure_dt=dep_dt)
+
+        for r in routes:
+            for cp in r['checkpoints']:
+                self.assertEqual(cp['weather_status'], 'unavailable')
+                self.assertIsNone(cp['weather']['wind_speed_mph'])

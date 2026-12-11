@@ -1,9 +1,17 @@
 from datetime import datetime, timedelta, timezone
+import logging
+import math
+import time
 import requests
 
+logger = logging.getLogger(__name__)
+
 OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast'
-WEATHER_TIMEOUT_SECONDS = 12
-BATCH_SIZE = 50
+WEATHER_TIMEOUT_SECONDS = 20
+BATCH_SIZE = 25
+MAX_RETRIES = 1
+RETRY_DELAY_SECONDS = 1.0
+INTER_BATCH_DELAY_SECONDS = 0.15
 HOURLY_VARIABLES = 'wind_speed_10m,precipitation,rain,snowfall'
 FORECAST_HORIZON_HOURS = 48
 
@@ -60,49 +68,141 @@ def _nearest_utc_hour_key(iso_datetime_str):
     return rounded.strftime('%Y-%m-%dT%H:00'), rounded.isoformat()
 
 
-def _fetch_open_meteo_batch(coords_batch):
+def _compute_required_forecast_days(routes, departure_dt):
+    now_utc = datetime.now(timezone.utc)
+    max_target_utc = now_utc
+
+    if departure_dt is not None:
+        dep_utc = (
+            departure_dt.replace(tzinfo=timezone.utc)
+            if departure_dt.tzinfo is None
+            else departure_dt.astimezone(timezone.utc)
+        )
+        max_target_utc = max(
+            max_target_utc, dep_utc + timedelta(hours=FORECAST_HORIZON_HOURS)
+        )
+
+    for route in routes:
+        for cp in route.get('checkpoints', []):
+            arrival_iso = cp.get('estimated_arrival_datetime')
+            if not arrival_iso:
+                continue
+            arr_dt = datetime.fromisoformat(arrival_iso)
+            arr_utc = (
+                arr_dt.replace(tzinfo=timezone.utc)
+                if arr_dt.tzinfo is None
+                else arr_dt.astimezone(timezone.utc)
+            )
+            if arr_utc > max_target_utc:
+                max_target_utc = arr_utc
+
+    days_needed = math.ceil((max_target_utc - now_utc).total_seconds() / 86400) + 1
+    return max(1, min(16, days_needed))
+
+
+def _fetch_open_meteo_batch(coords_batch, forecast_days=16):
     latitudes = ','.join(str(lat) for lat, _ in coords_batch)
     longitudes = ','.join(str(lon) for _, lon in coords_batch)
 
-    try:
-        response = requests.get(
-            OPEN_METEO_URL,
-            params={
-                'latitude': latitudes,
-                'longitude': longitudes,
-                'hourly': HOURLY_VARIABLES,
-                'timezone': 'UTC',
-                'forecast_days': 16,
-            },
-            timeout=WEATHER_TIMEOUT_SECONDS,
-        )
-    except requests.Timeout:
-        return None, 'Weather service timed out while contacting Open-Meteo.'
-    except requests.RequestException:
-        return None, 'Unable to reach Open-Meteo weather service.'
+    last_error = 'Unable to reach Open-Meteo weather service.'
 
-    if response.status_code != 200:
-        return None, f'Open-Meteo weather service returned HTTP {response.status_code}.'
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            response = requests.get(
+                OPEN_METEO_URL,
+                params={
+                    'latitude': latitudes,
+                    'longitude': longitudes,
+                    'hourly': HOURLY_VARIABLES,
+                    'timezone': 'UTC',
+                    'forecast_days': forecast_days,
+                },
+                timeout=WEATHER_TIMEOUT_SECONDS,
+            )
+        except requests.Timeout:
+            last_error = 'Weather service timed out while contacting Open-Meteo.'
+            logger.warning(
+                'Open-Meteo request timed out (batch_size=%d, attempt=%d/%d)',
+                len(coords_batch),
+                attempt + 1,
+                MAX_RETRIES + 1,
+            )
+            if attempt < MAX_RETRIES:
+                time.sleep(RETRY_DELAY_SECONDS)
+                continue
+            return None, last_error
+        except requests.RequestException as exc:
+            last_error = 'Unable to reach Open-Meteo weather service.'
+            logger.warning(
+                'Open-Meteo request failed (batch_size=%d, attempt=%d/%d, error=%s)',
+                len(coords_batch),
+                attempt + 1,
+                MAX_RETRIES + 1,
+                type(exc).__name__,
+            )
+            if attempt < MAX_RETRIES:
+                time.sleep(RETRY_DELAY_SECONDS)
+                continue
+            return None, last_error
 
-    try:
-        payload = response.json()
-    except ValueError:
-        return None, 'Open-Meteo returned an invalid JSON response.'
+        if response.status_code in (429, 500, 502, 503, 504):
+            last_error = (
+                'Open-Meteo weather service is temporarily rate-limited.'
+                if response.status_code == 429
+                else f'Open-Meteo weather service returned HTTP {response.status_code}.'
+            )
+            logger.warning(
+                'Open-Meteo HTTP %d (batch_size=%d, attempt=%d/%d, body=%s)',
+                response.status_code,
+                len(coords_batch),
+                attempt + 1,
+                MAX_RETRIES + 1,
+                response.text[:200],
+            )
+            if attempt < MAX_RETRIES:
+                time.sleep(RETRY_DELAY_SECONDS)
+                continue
+            return None, last_error
 
-    if isinstance(payload, dict) and payload.get('error'):
-        return None, payload.get('reason') or 'Open-Meteo rejected the forecast request.'
+        if response.status_code != 200:
+            logger.warning(
+                'Open-Meteo HTTP %d (batch_size=%d, body=%s)',
+                response.status_code,
+                len(coords_batch),
+                response.text[:200],
+            )
+            return None, f'Open-Meteo weather service returned HTTP {response.status_code}.'
 
-    if isinstance(payload, dict):
-        items = [payload]
-    elif isinstance(payload, list):
-        items = payload
-    else:
-        return None, 'Open-Meteo returned an unexpected response structure.'
+        try:
+            payload = response.json()
+        except ValueError:
+            logger.warning('Open-Meteo returned invalid JSON (batch_size=%d)', len(coords_batch))
+            return None, 'Open-Meteo returned an invalid JSON response.'
 
-    if len(items) != len(coords_batch):
-        return None, 'Open-Meteo response count did not match requested coordinates.'
+        if isinstance(payload, dict) and payload.get('error'):
+            reason = payload.get('reason') or 'Open-Meteo rejected the forecast request.'
+            logger.warning('Open-Meteo API error: %s', reason)
+            return None, reason
 
-    return items, None
+        if isinstance(payload, dict):
+            items = [payload]
+        elif isinstance(payload, list):
+            items = payload
+        else:
+            logger.warning('Open-Meteo returned unexpected payload type: %s', type(payload).__name__)
+            return None, 'Open-Meteo returned an unexpected response structure.'
+
+        if len(items) != len(coords_batch):
+            logger.warning(
+                'Open-Meteo response count mismatch (expected=%d, got=%d)',
+                len(coords_batch),
+                len(items),
+            )
+            return None, 'Open-Meteo response count did not match requested coordinates.'
+
+        return items, None
+
+    return None, last_error
 
 
 def _build_hourly_lookup(forecast_item):
@@ -243,10 +343,19 @@ def enrich_routes_with_weather(routes, departure_dt=None):
                 coord_cache[key] = None
                 unique_coords.append(key)
 
+    forecast_days = _compute_required_forecast_days(routes, departure_dt)
     batch_errors = {}
-    for start in range(0, len(unique_coords), BATCH_SIZE):
-        batch = unique_coords[start:start + BATCH_SIZE]
-        items, error_reason = _fetch_open_meteo_batch(batch)
+    batches = [
+        unique_coords[start:start + BATCH_SIZE]
+        for start in range(0, len(unique_coords), BATCH_SIZE)
+    ]
+
+    for batch_index, batch in enumerate(batches):
+        if batch_index > 0:
+            time.sleep(INTER_BATCH_DELAY_SECONDS)
+        items, error_reason = _fetch_open_meteo_batch(
+            batch, forecast_days=forecast_days
+        )
         if error_reason:
             for key in batch:
                 batch_errors[key] = error_reason
