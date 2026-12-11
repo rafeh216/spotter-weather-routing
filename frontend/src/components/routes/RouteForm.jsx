@@ -11,6 +11,21 @@ import LocationAutocomplete from './LocationAutocomplete'
 
 const INTERVAL_OPTIONS = [10, 25, 50]
 
+function getTodayDate() {
+  const now = new Date()
+  const year = now.getFullYear()
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+function getCurrentTime() {
+  const now = new Date()
+  const hours = String(now.getHours()).padStart(2, '0')
+  const mins = String(now.getMinutes()).padStart(2, '0')
+  return `${hours}:${mins}`
+}
+
 export default function RouteForm({
   origin,
   destination,
@@ -101,6 +116,7 @@ export default function RouteForm({
               <input
                 id="departure-date"
                 type="date"
+                min={getTodayDate()}
                 value={departureDate}
                 onChange={(e) => onDepartureDateChange(e.target.value)}
                 disabled={isLoading}
@@ -121,6 +137,7 @@ export default function RouteForm({
               <input
                 id="departure-time"
                 type="time"
+                min={departureDate === getTodayDate() ? getCurrentTime() : undefined}
                 value={departureTime}
                 onChange={(e) => onDepartureTimeChange(e.target.value)}
                 disabled={isLoading}

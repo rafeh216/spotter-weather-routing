@@ -243,10 +243,11 @@ class RecommendationTests(SimpleTestCase):
 
 class SerializerValidationTests(SimpleTestCase):
     def test_load_weight_must_be_positive(self):
+        future_dep = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
         base = {
             'origin': 'Islamabad, Pakistan',
             'destination': 'Lahore, Pakistan',
-            'departure_datetime': '2026-12-11T08:00:00+05:00',
+            'departure_datetime': future_dep,
             'checkpoint_interval_miles': 25,
         }
         s_zero = AnalyzeRoutesRequestSerializer(data={**base, 'load_weight_lb': 0})
@@ -257,6 +258,18 @@ class SerializerValidationTests(SimpleTestCase):
 
         s_ok = AnalyzeRoutesRequestSerializer(data={**base, 'load_weight_lb': 35000})
         self.assertTrue(s_ok.is_valid())
+
+    def test_past_departure_datetime_rejected(self):
+        past_dep = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        s_past = AnalyzeRoutesRequestSerializer(data={
+            'origin': 'Islamabad, Pakistan',
+            'destination': 'Lahore, Pakistan',
+            'departure_datetime': past_dep,
+            'checkpoint_interval_miles': 25,
+            'load_weight_lb': 35000,
+        })
+        self.assertFalse(s_past.is_valid())
+        self.assertIn('departure_datetime', s_past.errors)
 
     def test_structured_location_validation(self):
         valid = RouteRequestSerializer(data={

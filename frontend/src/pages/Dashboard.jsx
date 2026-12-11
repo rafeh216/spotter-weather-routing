@@ -10,12 +10,25 @@ import ForecastControls from '../components/weather/ForecastControls'
 import WeatherSummary from '../components/weather/WeatherSummary'
 import { analyzeRoutes, getHealthStatus } from '../services/api'
 
-function getDefaultDate() {
-  const now = new Date()
-  const year = now.getFullYear()
-  const month = String(now.getMonth() + 1).padStart(2, '0')
-  const day = String(now.getDate()).padStart(2, '0')
+function getLocalDateStr(date) {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
   return `${year}-${month}-${day}`
+}
+
+function getLocalTimeStr(date) {
+  const hours = String(date.getHours()).padStart(2, '0')
+  const mins = String(date.getMinutes()).padStart(2, '0')
+  return `${hours}:${mins}`
+}
+
+function getDefaultDeparture() {
+  const target = new Date(Date.now() + 15 * 60 * 1000)
+  return {
+    date: getLocalDateStr(target),
+    time: getLocalTimeStr(target),
+  }
 }
 
 function buildTimezoneAwareIso(dateStr, timeStr) {
@@ -34,8 +47,12 @@ export default function Dashboard() {
   const [destination, setDestination] = useState('')
   const [originLocation, setOriginLocation] = useState(null)
   const [destinationLocation, setDestinationLocation] = useState(null)
-  const [departureDate, setDepartureDate] = useState(getDefaultDate)
-  const [departureTime, setDepartureTime] = useState('08:00')
+  const [departureDate, setDepartureDate] = useState(
+    () => getDefaultDeparture().date
+  )
+  const [departureTime, setDepartureTime] = useState(
+    () => getDefaultDeparture().time
+  )
   const [checkpointInterval, setCheckpointInterval] = useState(25)
   const [loadWeight, setLoadWeight] = useState('35000')
   const [originPlace, setOriginPlace] = useState(null)
@@ -100,6 +117,15 @@ export default function Dashboard() {
 
     if (!departureDate || !departureTime) {
       setError('Please select a departure date and time.')
+      return
+    }
+
+    const selectedDateTime = new Date(`${departureDate}T${departureTime}:00`)
+    if (
+      Number.isNaN(selectedDateTime.getTime()) ||
+      selectedDateTime.getTime() < Date.now() - 2 * 60 * 1000
+    ) {
+      setError('Departure date and time cannot be in the past.')
       return
     }
 

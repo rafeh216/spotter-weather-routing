@@ -1,4 +1,5 @@
-from datetime import timezone
+from datetime import timedelta, timezone as dt_timezone
+from django.utils import timezone as dj_timezone
 from rest_framework import serializers
 
 ALLOWED_INTERVALS = (10, 25, 50)
@@ -83,7 +84,11 @@ class AnalyzeRoutesRequestSerializer(RouteRequestSerializer):
 
     def validate_departure_datetime(self, value):
         if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
+            value = value.replace(tzinfo=dt_timezone.utc)
+        if value < dj_timezone.now() - timedelta(minutes=2):
+            raise serializers.ValidationError(
+                'Departure date and time cannot be in the past.'
+            )
         return value
 
     def validate_checkpoint_interval_miles(self, value):
