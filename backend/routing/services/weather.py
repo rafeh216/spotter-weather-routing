@@ -2,16 +2,18 @@ from datetime import datetime, timedelta, timezone
 import logging
 import math
 import time
+from django.core.cache import cache
 import requests
 
 logger = logging.getLogger(__name__)
 
 OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast'
 WEATHER_TIMEOUT_SECONDS = 20
-BATCH_SIZE = 25
+BATCH_SIZE = 50
 MAX_RETRIES = 1
 RETRY_DELAY_SECONDS = 1.0
 INTER_BATCH_DELAY_SECONDS = 0.15
+CACHE_TTL_SECONDS = 1800
 HOURLY_VARIABLES = 'wind_speed_10m,precipitation,rain,snowfall'
 FORECAST_HORIZON_HOURS = 48
 
@@ -68,6 +70,10 @@ def _nearest_utc_hour_key(iso_datetime_str):
     return rounded.strftime('%Y-%m-%dT%H:00'), rounded.isoformat()
 
 
+def _coord_cache_key(lat, lon, forecast_days):
+    return f'open_meteo:v1:{lat}:{lon}:{forecast_days}'
+
+
 def _compute_required_forecast_days(routes, departure_dt):
     now_utc = datetime.now(timezone.utc)
     max_target_utc = now_utc
@@ -100,6 +106,14 @@ def _compute_required_forecast_days(routes, departure_dt):
     return max(1, min(16, days_needed))
 
 
+def _is_daily_quota_error(response_text):
+    lowered = (response_text or '').lower()
+    return any(
+        marker in lowered
+        for marker in ('daily', 'tomorrow', 'limit exceeded', 'quota')
+    )
+
+
 def _fetch_open_meteo_batch(coords_batch, forecast_days=16):
     latitudes = ','.join(str(lat) for lat, _ in coords_batch)
     longitudes = ','.join(str(lon) for _, lon in coords_batch)
@@ -130,7 +144,7 @@ def _fetch_open_meteo_batch(coords_batch, forecast_days=16):
             if attempt < MAX_RETRIES:
                 time.sleep(RETRY_DELAY_SECONDS)
                 continue
-            return None, last_error
+            return None, last_error, False
         except requests.RequestException as exc:
             last_error = 'Unable to reach Open-Meteo weather service.'
             logger.warning(
@@ -143,46 +157,73 @@ def _fetch_open_meteo_batch(coords_batch, forecast_days=16):
             if attempt < MAX_RETRIES:
                 time.sleep(RETRY_DELAY_SECONDS)
                 continue
-            return None, last_error
+            return None, last_error, False
 
-        if response.status_code in (429, 500, 502, 503, 504):
-            last_error = (
-                'Open-Meteo weather service is temporarily rate-limited.'
-                if response.status_code == 429
-                else f'Open-Meteo weather service returned HTTP {response.status_code}.'
+        if response.status_code == 429:
+            body_preview = (response.text or '')[:200]
+            if _is_daily_quota_error(body_preview):
+                logger.warning(
+                    'Open-Meteo daily quota exhausted (batch_size=%d, body=%s)',
+                    len(coords_batch),
+                    body_preview,
+                )
+                return (
+                    None,
+                    'Open-Meteo daily API request limit exceeded. Weather data is temporarily unavailable.',
+                    True,
+                )
+
+            last_error = 'Open-Meteo weather service is temporarily rate-limited.'
+            logger.warning(
+                'Open-Meteo HTTP 429 rate limit (batch_size=%d, attempt=%d/%d, body=%s)',
+                len(coords_batch),
+                attempt + 1,
+                MAX_RETRIES + 1,
+                body_preview,
             )
+            if attempt < MAX_RETRIES:
+                time.sleep(RETRY_DELAY_SECONDS)
+                continue
+            return None, last_error, False
+
+        if response.status_code in (500, 502, 503, 504):
+            last_error = f'Open-Meteo weather service returned HTTP {response.status_code}.'
             logger.warning(
                 'Open-Meteo HTTP %d (batch_size=%d, attempt=%d/%d, body=%s)',
                 response.status_code,
                 len(coords_batch),
                 attempt + 1,
                 MAX_RETRIES + 1,
-                response.text[:200],
+                (response.text or '')[:200],
             )
             if attempt < MAX_RETRIES:
                 time.sleep(RETRY_DELAY_SECONDS)
                 continue
-            return None, last_error
+            return None, last_error, False
 
         if response.status_code != 200:
             logger.warning(
                 'Open-Meteo HTTP %d (batch_size=%d, body=%s)',
                 response.status_code,
                 len(coords_batch),
-                response.text[:200],
+                (response.text or '')[:200],
             )
-            return None, f'Open-Meteo weather service returned HTTP {response.status_code}.'
+            return (
+                None,
+                f'Open-Meteo weather service returned HTTP {response.status_code}.',
+                False,
+            )
 
         try:
             payload = response.json()
         except ValueError:
             logger.warning('Open-Meteo returned invalid JSON (batch_size=%d)', len(coords_batch))
-            return None, 'Open-Meteo returned an invalid JSON response.'
+            return None, 'Open-Meteo returned an invalid JSON response.', False
 
         if isinstance(payload, dict) and payload.get('error'):
             reason = payload.get('reason') or 'Open-Meteo rejected the forecast request.'
             logger.warning('Open-Meteo API error: %s', reason)
-            return None, reason
+            return None, reason, False
 
         if isinstance(payload, dict):
             items = [payload]
@@ -190,7 +231,7 @@ def _fetch_open_meteo_batch(coords_batch, forecast_days=16):
             items = payload
         else:
             logger.warning('Open-Meteo returned unexpected payload type: %s', type(payload).__name__)
-            return None, 'Open-Meteo returned an unexpected response structure.'
+            return None, 'Open-Meteo returned an unexpected response structure.', False
 
         if len(items) != len(coords_batch):
             logger.warning(
@@ -198,11 +239,11 @@ def _fetch_open_meteo_batch(coords_batch, forecast_days=16):
                 len(coords_batch),
                 len(items),
             )
-            return None, 'Open-Meteo response count did not match requested coordinates.'
+            return None, 'Open-Meteo response count did not match requested coordinates.', False
 
-        return items, None
+        return items, None, False
 
-    return None, last_error
+    return None, last_error, False
 
 
 def _build_hourly_lookup(forecast_item):
@@ -333,40 +374,60 @@ def _extract_48h_series(forecast_item, departure_dt, error_reason=None):
 
 
 def enrich_routes_with_weather(routes, departure_dt=None):
+    forecast_days = _compute_required_forecast_days(routes, departure_dt)
     coord_cache = {}
-    unique_coords = []
+    uncached_coords = []
 
     for route in routes:
         for cp in route.get('checkpoints', []):
-            key = (round(cp['latitude'], 3), round(cp['longitude'], 3))
-            if key not in coord_cache:
-                coord_cache[key] = None
-                unique_coords.append(key)
+            key = (round(cp['latitude'], 2), round(cp['longitude'], 2))
+            if key in coord_cache:
+                continue
 
-    forecast_days = _compute_required_forecast_days(routes, departure_dt)
+            cached_item = cache.get(_coord_cache_key(key[0], key[1], forecast_days))
+            if cached_item is not None:
+                coord_cache[key] = cached_item
+            else:
+                coord_cache[key] = None
+                uncached_coords.append(key)
+
     batch_errors = {}
     batches = [
-        unique_coords[start:start + BATCH_SIZE]
-        for start in range(0, len(unique_coords), BATCH_SIZE)
+        uncached_coords[start:start + BATCH_SIZE]
+        for start in range(0, len(uncached_coords), BATCH_SIZE)
     ]
 
+    quota_exhausted_reason = None
     for batch_index, batch in enumerate(batches):
+        if quota_exhausted_reason:
+            for key in batch:
+                batch_errors[key] = quota_exhausted_reason
+            continue
+
         if batch_index > 0:
             time.sleep(INTER_BATCH_DELAY_SECONDS)
-        items, error_reason = _fetch_open_meteo_batch(
+
+        items, error_reason, is_daily_quota = _fetch_open_meteo_batch(
             batch, forecast_days=forecast_days
         )
         if error_reason:
+            if is_daily_quota:
+                quota_exhausted_reason = error_reason
             for key in batch:
                 batch_errors[key] = error_reason
         else:
             for key, item in zip(batch, items):
                 coord_cache[key] = item
+                cache.set(
+                    _coord_cache_key(key[0], key[1], forecast_days),
+                    item,
+                    timeout=CACHE_TTL_SECONDS,
+                )
 
     for route in routes:
         enriched_checkpoints = []
         for cp in route.get('checkpoints', []):
-            key = (round(cp['latitude'], 3), round(cp['longitude'], 3))
+            key = (round(cp['latitude'], 2), round(cp['longitude'], 2))
             item = coord_cache.get(key)
             err = batch_errors.get(key)
 

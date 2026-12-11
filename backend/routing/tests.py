@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
+from django.core.cache import cache
 from django.test import SimpleTestCase
 from routing.serializers import AnalyzeRoutesRequestSerializer, RouteRequestSerializer
 from routing.services.recommendation import select_recommended_route
@@ -349,15 +350,18 @@ class ForecastSeriesTests(SimpleTestCase):
 
 
 class WeatherBatchingTests(SimpleTestCase):
-    def _make_sample_route(self, route_id, count, dep_dt):
+    def setUp(self):
+        cache.clear()
+
+    def _make_sample_route(self, route_id, count, dep_dt, lat_step=0.05):
         cps = []
         for i in range(count):
             eta = dep_dt + timedelta(minutes=i * 15)
             cps.append({
                 'checkpoint_id': f'{route_id}-cp-{i + 1}',
                 'sequence': i + 1,
-                'latitude': round(39.0 + i * 0.05, 4),
-                'longitude': round(-82.0 + i * 0.05, 4),
+                'latitude': round(39.0 + i * lat_step, 4),
+                'longitude': round(-82.0 + i * lat_step, 4),
                 'distance_from_origin_miles': float(i * 10),
                 'distance_to_destination_miles': float((count - 1 - i) * 10),
                 'estimated_arrival_datetime': eta.isoformat(),
@@ -365,10 +369,10 @@ class WeatherBatchingTests(SimpleTestCase):
             })
         return {'id': route_id, 'name': route_id, 'checkpoints': cps}
 
-    def _mock_open_meteo_response(self, count, status_code=200):
+    def _mock_open_meteo_response(self, count, status_code=200, body_text=''):
         resp = Mock()
         resp.status_code = status_code
-        resp.text = 'rate limited' if status_code != 200 else ''
+        resp.text = body_text or ('rate limited' if status_code != 200 else '')
         if status_code == 200:
             now_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
             times = [(now_hour + timedelta(hours=h)).strftime('%Y-%m-%dT%H:00') for h in range(120)]
@@ -408,22 +412,56 @@ class WeatherBatchingTests(SimpleTestCase):
         cps = route['checkpoints']
         self.assertEqual(len(cps), 55)
         self.assertEqual(cps[0]['weather_status'], 'available')
-        self.assertEqual(cps[24]['weather_status'], 'available')
-        self.assertEqual(cps[25]['weather_status'], 'unavailable')
-        self.assertIn('503', cps[25]['weather_unavailable_reason'])
+        self.assertEqual(cps[49]['weather_status'], 'available')
+        self.assertEqual(cps[50]['weather_status'], 'unavailable')
+        self.assertIn('503', cps[50]['weather_unavailable_reason'])
 
     @patch('routing.services.weather.time.sleep')
     @patch('routing.services.weather.requests.get')
-    def test_retry_succeeds_after_429(self, mock_get, mock_sleep):
+    def test_daily_quota_429_does_not_retry_and_skips_remaining_batches(self, mock_get, mock_sleep):
+        dep_dt = datetime.now(timezone.utc) + timedelta(hours=2)
+        route = self._make_sample_route('route-1', 60, dep_dt)
+
+        mock_get.return_value = self._mock_open_meteo_response(
+            50,
+            status_code=429,
+            body_text='{"error":true,"reason":"Daily API request limit exceeded. Please try again tomorrow."}',
+        )
+        enrich_routes_with_weather([route], departure_dt=dep_dt)
+
+        self.assertEqual(mock_get.call_count, 1)
+        for cp in route['checkpoints']:
+            self.assertEqual(cp['weather_status'], 'unavailable')
+            self.assertIn('daily API request limit exceeded', cp['weather_unavailable_reason'])
+
+    @patch('routing.services.weather.time.sleep')
+    @patch('routing.services.weather.requests.get')
+    def test_transient_429_retries_and_recovers(self, mock_get, mock_sleep):
         dep_dt = datetime.now(timezone.utc) + timedelta(hours=2)
         route = self._make_sample_route('route-1', 5, dep_dt)
 
         mock_get.side_effect = [
-            self._mock_open_meteo_response(5, status_code=429),
+            self._mock_open_meteo_response(5, status_code=429, body_text='Minutely limit'),
             self._mock_open_meteo_response(5, status_code=200),
         ]
         enrich_routes_with_weather([route], departure_dt=dep_dt)
         self.assertTrue(all(cp['weather_status'] == 'available' for cp in route['checkpoints']))
+
+    @patch('routing.services.weather.time.sleep')
+    @patch('routing.services.weather.requests.get')
+    def test_repeated_route_requests_use_cache_and_deduplicate(self, mock_get, mock_sleep):
+        dep_dt = datetime.now(timezone.utc) + timedelta(hours=2)
+        r1 = self._make_sample_route('route-1', 4, dep_dt)
+        r2 = self._make_sample_route('route-2', 4, dep_dt)
+
+        mock_get.return_value = self._mock_open_meteo_response(4, status_code=200)
+        enrich_routes_with_weather([r1, r2], departure_dt=dep_dt)
+        self.assertEqual(mock_get.call_count, 1)
+
+        r1_repeat = self._make_sample_route('route-1', 4, dep_dt)
+        enrich_routes_with_weather([r1_repeat], departure_dt=dep_dt)
+        self.assertEqual(mock_get.call_count, 1)
+        self.assertTrue(all(cp['weather_status'] == 'available' for cp in r1_repeat['checkpoints']))
 
     @patch('routing.services.weather.time.sleep')
     @patch('routing.services.weather.requests.get')
@@ -433,7 +471,7 @@ class WeatherBatchingTests(SimpleTestCase):
             self._make_sample_route('route-1', 10, dep_dt),
             self._make_sample_route('route-2', 10, dep_dt),
         ]
-        mock_get.return_value = self._mock_open_meteo_response(20, status_code=502)
+        mock_get.return_value = self._mock_open_meteo_response(10, status_code=502)
         enrich_routes_with_weather(routes, departure_dt=dep_dt)
 
         for r in routes:
