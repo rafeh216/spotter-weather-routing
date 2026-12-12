@@ -130,6 +130,19 @@ USE_TZ = True
 STATIC_URL = 'static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+        'LOCATION': BASE_DIR / '.weather_cache',
+    }
+}
+
+WEATHER_API_BASE_URL = os.getenv(
+    'WEATHER_API_BASE_URL',
+    'https://api.open-meteo.com/v1/forecast',
+).strip()
+WEATHER_API_KEY = os.getenv('WEATHER_API_KEY', '').strip()
+
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 

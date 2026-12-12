@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 from django.core.cache import cache
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 from routing.serializers import AnalyzeRoutesRequestSerializer, RouteRequestSerializer
 from routing.services.recommendation import select_recommended_route
 from routing.services.risk import (
@@ -478,3 +478,29 @@ class WeatherBatchingTests(SimpleTestCase):
             for cp in r['checkpoints']:
                 self.assertEqual(cp['weather_status'], 'unavailable')
                 self.assertIsNone(cp['weather']['wind_speed_mph'])
+
+    @patch('routing.services.weather.requests.get')
+    def test_default_and_custom_weather_api_settings(self, mock_get):
+        dep_dt = datetime.now(timezone.utc) + timedelta(hours=2)
+        route = self._make_sample_route('route-1', 2, dep_dt)
+        mock_get.return_value = self._mock_open_meteo_response(2, status_code=200)
+
+        with override_settings(
+            WEATHER_API_BASE_URL='https://api.open-meteo.com/v1/forecast',
+            WEATHER_API_KEY='',
+        ):
+            enrich_routes_with_weather([route], departure_dt=dep_dt)
+            called_url, called_kwargs = mock_get.call_args[0][0], mock_get.call_args[1]
+            self.assertEqual(called_url, 'https://api.open-meteo.com/v1/forecast')
+            self.assertNotIn('apikey', called_kwargs['params'])
+
+        cache.clear()
+        route2 = self._make_sample_route('route-1', 2, dep_dt)
+        with override_settings(
+            WEATHER_API_BASE_URL='https://customer-api.open-meteo.com/v1/forecast',
+            WEATHER_API_KEY='test-open-meteo-key',
+        ):
+            enrich_routes_with_weather([route2], departure_dt=dep_dt)
+            called_url, called_kwargs = mock_get.call_args[0][0], mock_get.call_args[1]
+            self.assertEqual(called_url, 'https://customer-api.open-meteo.com/v1/forecast')
+            self.assertEqual(called_kwargs['params']['apikey'], 'test-open-meteo-key')

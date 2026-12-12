@@ -105,6 +105,8 @@ Frontend runs at `http://localhost:5173`.
 - `ALLOWED_HOSTS`: Comma-separated allowed hostnames
 - `CORS_ALLOWED_ORIGINS`: Comma-separated allowed frontend origins
 - `MAPBOX_ACCESS_TOKEN`: Server-side Mapbox token (never exposed to the frontend)
+- `WEATHER_API_BASE_URL`: Weather forecast API endpoint (defaults to `https://api.open-meteo.com/v1/forecast`; can point to Open-Meteo's Customer API or a Cloudflare Worker proxy)
+- `WEATHER_API_KEY`: Optional API key for Open-Meteo Customer API (sent as `apikey` query parameter when set; never exposed to the frontend or logs)
 
 ### Frontend (`frontend/.env`)
 
@@ -156,7 +158,14 @@ At shared boundaries, the higher risk category applies. Base risk is the highest
 - Root directory: `backend`
 - Build command: `pip install -r requirements.txt && python manage.py collectstatic --noinput && python manage.py migrate`
 - Start command: `gunicorn config.wsgi:application --bind 0.0.0.0:$PORT`
-- Environment variables: `DJANGO_SECRET_KEY`, `DEBUG=False`, `MAPBOX_ACCESS_TOKEN`, `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`
+- Environment variables: `DJANGO_SECRET_KEY`, `DEBUG=False`, `MAPBOX_ACCESS_TOKEN`, `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `WEATHER_API_BASE_URL`, `WEATHER_API_KEY` (optional)
+
+### Shared-IP Rate Limiting & Cloudflare Worker Proxy Option
+
+Free shared hosting IPs (such as Render's shared outbound IPs) can hit Open-Meteo's daily IP quota (`HTTP 429`). Beyond persistent server-side file caching (`FileBasedCache`), two zero-code-change options are supported via environment variables:
+
+1. **Open-Meteo Customer API**: Set `WEATHER_API_BASE_URL=https://customer-api.open-meteo.com/v1/forecast` and `WEATHER_API_KEY=<your_key>` in Render.
+2. **Cloudflare Worker Proxy**: Deploy a lightweight Cloudflare Worker that accepts only `GET` requests from your Render backend (optionally gated by a shared header or allowed query parameter whitelist), forwards `latitude`, `longitude`, `hourly`, `timezone`, and `forecast_days` to `https://api.open-meteo.com/v1/forecast`, caches responses at Cloudflare's edge, and returns the JSON to Django. Set `WEATHER_API_BASE_URL=https://<your-worker>.workers.dev` in Render. Keep all proxy URLs and keys strictly in Render backend environment variables—never in frontend code.
 
 ### Frontend on Vercel (`frontend/vercel.json`)
 

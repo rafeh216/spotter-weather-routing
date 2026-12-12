@@ -2,12 +2,13 @@ from datetime import datetime, timedelta, timezone
 import logging
 import math
 import time
+from django.conf import settings
 from django.core.cache import cache
 import requests
 
 logger = logging.getLogger(__name__)
 
-OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast'
+DEFAULT_OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast'
 WEATHER_TIMEOUT_SECONDS = 20
 BATCH_SIZE = 50
 MAX_RETRIES = 1
@@ -114,23 +115,39 @@ def _is_daily_quota_error(response_text):
     )
 
 
+def _get_weather_api_url():
+    configured = getattr(settings, 'WEATHER_API_BASE_URL', '') or ''
+    return configured.strip() or DEFAULT_OPEN_METEO_URL
+
+
+def _get_weather_api_key():
+    configured = getattr(settings, 'WEATHER_API_KEY', '') or ''
+    return configured.strip()
+
+
 def _fetch_open_meteo_batch(coords_batch, forecast_days=16):
     latitudes = ','.join(str(lat) for lat, _ in coords_batch)
     longitudes = ','.join(str(lon) for _, lon in coords_batch)
+    api_url = _get_weather_api_url()
+    api_key = _get_weather_api_key()
+
+    params = {
+        'latitude': latitudes,
+        'longitude': longitudes,
+        'hourly': HOURLY_VARIABLES,
+        'timezone': 'UTC',
+        'forecast_days': forecast_days,
+    }
+    if api_key:
+        params['apikey'] = api_key
 
     last_error = 'Unable to reach Open-Meteo weather service.'
 
     for attempt in range(MAX_RETRIES + 1):
         try:
             response = requests.get(
-                OPEN_METEO_URL,
-                params={
-                    'latitude': latitudes,
-                    'longitude': longitudes,
-                    'hourly': HOURLY_VARIABLES,
-                    'timezone': 'UTC',
-                    'forecast_days': forecast_days,
-                },
+                api_url,
+                params=params,
                 timeout=WEATHER_TIMEOUT_SECONDS,
             )
         except requests.Timeout:
