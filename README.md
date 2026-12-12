@@ -8,7 +8,7 @@ Spotter is a full-stack, weather-aware truck routing application that helps comm
 
 - **Frontend**: React 19, Vite, JavaScript, Tailwind CSS v4, Axios, React Leaflet, Leaflet, Lucide React, React Router
 - **Backend**: Python 3.14, Django, Django REST Framework, `django-cors-headers`, `python-dotenv`, `requests`, Gunicorn, WhiteNoise
-- **External APIs**: Mapbox Geocoding API v5, Mapbox Directions API v5 (`mapbox/driving`), Open-Meteo Forecast API
+- **External APIs**: Mapbox Geocoding API v5, Mapbox Directions API v5 (`mapbox/driving`), WeatherAPI.com Forecast API (with Open-Meteo fallback support)
 
 ## Project Architecture
 
@@ -105,8 +105,9 @@ Frontend runs at `http://localhost:5173`.
 - `ALLOWED_HOSTS`: Comma-separated allowed hostnames
 - `CORS_ALLOWED_ORIGINS`: Comma-separated allowed frontend origins
 - `MAPBOX_ACCESS_TOKEN`: Server-side Mapbox token (never exposed to the frontend)
-- `WEATHER_API_BASE_URL`: Weather forecast API endpoint (defaults to `https://api.open-meteo.com/v1/forecast`; can point to Open-Meteo's Customer API or a Cloudflare Worker proxy)
-- `WEATHER_API_KEY`: Optional API key for Open-Meteo Customer API (sent as `apikey` query parameter when set; never exposed to the frontend or logs)
+- `WEATHER_API_PROVIDER`: Weather provider selector (`weatherapi` default, or `open_meteo`)
+- `WEATHER_API_BASE_URL`: Weather forecast API endpoint (defaults to `https://api.weatherapi.com/v1/forecast.json`)
+- `WEATHER_API_KEY`: Server-side WeatherAPI.com API key (never exposed to the frontend or logs)
 
 ### Frontend (`frontend/.env`)
 
@@ -158,7 +159,7 @@ At shared boundaries, the higher risk category applies. Base risk is the highest
 - Root directory: `backend`
 - Build command: `pip install -r requirements.txt && python manage.py collectstatic --noinput && python manage.py migrate`
 - Start command: `gunicorn config.wsgi:application --bind 0.0.0.0:$PORT`
-- Environment variables: `DJANGO_SECRET_KEY`, `DEBUG=False`, `MAPBOX_ACCESS_TOKEN`, `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `WEATHER_API_BASE_URL`, `WEATHER_API_KEY` (optional)
+- Environment variables: `DJANGO_SECRET_KEY`, `DEBUG=False`, `MAPBOX_ACCESS_TOKEN`, `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `WEATHER_API_PROVIDER=weatherapi`, `WEATHER_API_BASE_URL=https://api.weatherapi.com/v1/forecast.json`, `WEATHER_API_KEY`
 
 ### Shared-IP Rate Limiting & Cloudflare Worker Proxy Option
 

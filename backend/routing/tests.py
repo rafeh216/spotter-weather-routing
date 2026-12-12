@@ -349,6 +349,7 @@ class ForecastSeriesTests(SimpleTestCase):
         self.assertEqual(evaluated['weather_forecast'][2]['risk_level'], 'unavailable')
 
 
+@override_settings(WEATHER_API_PROVIDER='open_meteo')
 class WeatherBatchingTests(SimpleTestCase):
     def setUp(self):
         cache.clear()
@@ -504,3 +505,136 @@ class WeatherBatchingTests(SimpleTestCase):
             called_url, called_kwargs = mock_get.call_args[0][0], mock_get.call_args[1]
             self.assertEqual(called_url, 'https://customer-api.open-meteo.com/v1/forecast')
             self.assertEqual(called_kwargs['params']['apikey'], 'test-open-meteo-key')
+
+
+@override_settings(
+    WEATHER_API_PROVIDER='weatherapi',
+    WEATHER_API_BASE_URL='https://api.weatherapi.com/v1/forecast.json',
+    WEATHER_API_KEY='test-weatherapi-key',
+)
+class WeatherAPITests(SimpleTestCase):
+    def setUp(self):
+        cache.clear()
+
+    def _make_route(self, route_id, coords_list, dep_dt):
+        cps = []
+        for idx, (lat, lon) in enumerate(coords_list):
+            eta = dep_dt + timedelta(hours=idx)
+            cps.append({
+                'checkpoint_id': f'{route_id}-cp-{idx + 1}',
+                'sequence': idx + 1,
+                'latitude': lat,
+                'longitude': lon,
+                'distance_from_origin_miles': float(idx * 25),
+                'distance_to_destination_miles': float((len(coords_list) - 1 - idx) * 25),
+                'estimated_arrival_datetime': eta.isoformat(),
+                'minutes_after_departure': float(idx * 60),
+            })
+        return {'id': route_id, 'name': route_id, 'checkpoints': cps}
+
+    def _weatherapi_payload(self, base_hour_utc, hours_count=72, use_metric=False, snow=False):
+        hours = []
+        for h in range(hours_count):
+            dt = base_hour_utc + timedelta(hours=h)
+            entry = {
+                'time_epoch': int(dt.timestamp()),
+                'time': dt.strftime('%Y-%m-%d %H:%M'),
+                'will_it_rain': 0 if snow else 1,
+                'will_it_snow': 1 if snow else 0,
+                'condition': {'text': 'Light snow' if snow else 'Light rain'},
+            }
+            if use_metric:
+                entry['wind_kph'] = 32.1869  # ~20 mph
+                entry['precip_mm'] = 2.54    # 0.1 in/hr
+                if snow:
+                    entry['snow_cm'] = 2.54  # 1.0 in/hr
+            else:
+                entry['wind_mph'] = 22.5
+                entry['precip_in'] = 0.25
+            hours.append(entry)
+        return {'forecast': {'forecastday': [{'date': base_hour_utc.strftime('%Y-%m-%d'), 'hour': hours}]}}
+
+    @patch('routing.services.weather.requests.get')
+    def test_weatherapi_success_dedup_and_caching(self, mock_get):
+        base_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        dep_dt = base_hour + timedelta(hours=1)
+        r1 = self._make_route('route-1', [(33.68, 73.05), (32.50, 73.80)], dep_dt)
+        r2 = self._make_route('route-2', [(33.68, 73.05), (31.52, 74.36)], dep_dt)
+
+        resp = Mock()
+        resp.status_code = 200
+        resp.json.return_value = self._weatherapi_payload(base_hour)
+        mock_get.return_value = resp
+
+        enrich_routes_with_weather([r1, r2], departure_dt=dep_dt)
+        self.assertEqual(mock_get.call_count, 3)
+
+        for route in (r1, r2):
+            for cp in route['checkpoints']:
+                self.assertEqual(cp['weather_status'], 'available')
+                self.assertEqual(cp['weather']['wind_speed_mph'], 22.5)
+                self.assertEqual(cp['weather']['rain_in_per_hour'], 0.25)
+                self.assertEqual(cp['weather']['snowfall_in_per_hour'], 0.0)
+                self.assertEqual(len(cp['weather_forecast']), 49)
+
+        # Second call reuses FileBasedCache with zero additional HTTP calls
+        r1_again = self._make_route('route-1', [(33.68, 73.05), (32.50, 73.80)], dep_dt)
+        enrich_routes_with_weather([r1_again], departure_dt=dep_dt)
+        self.assertEqual(mock_get.call_count, 3)
+
+    @patch('routing.services.weather.requests.get')
+    def test_weatherapi_missing_api_key(self, mock_get):
+        dep_dt = datetime.now(timezone.utc) + timedelta(hours=1)
+        route = self._make_route('route-1', [(33.68, 73.05)], dep_dt)
+
+        with override_settings(WEATHER_API_KEY=''):
+            enrich_routes_with_weather([route], departure_dt=dep_dt)
+
+        mock_get.assert_not_called()
+        cp = route['checkpoints'][0]
+        self.assertEqual(cp['weather_status'], 'unavailable')
+        self.assertIn('WeatherAPI', cp['weather_unavailable_reason'])
+        self.assertIsNone(cp['weather']['wind_speed_mph'])
+
+    @patch('routing.services.weather.requests.get')
+    def test_weatherapi_metric_unit_conversions_and_snow(self, mock_get):
+        base_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        dep_dt = base_hour + timedelta(hours=1)
+        route = self._make_route('route-1', [(33.68, 73.05)], dep_dt)
+
+        resp = Mock()
+        resp.status_code = 200
+        resp.json.return_value = self._weatherapi_payload(base_hour, use_metric=True, snow=True)
+        mock_get.return_value = resp
+
+        enrich_routes_with_weather([route], departure_dt=dep_dt)
+        cp = route['checkpoints'][0]
+        self.assertEqual(cp['weather_status'], 'available')
+        self.assertAlmostEqual(cp['weather']['wind_speed_mph'], 20.0, places=1)
+        self.assertEqual(cp['weather']['snowfall_in_per_hour'], 1.0)
+
+    @patch('routing.services.weather.requests.get')
+    def test_weatherapi_partial_http_failure_and_unavailable_hour(self, mock_get):
+        base_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        dep_dt = base_hour
+        route = self._make_route('route-1', [(33.68, 73.05), (31.52, 74.36)], dep_dt)
+        route['checkpoints'][0]['estimated_arrival_datetime'] = (base_hour + timedelta(hours=2)).isoformat()
+
+        def side_effect(url, params=None, timeout=None):
+            r = Mock()
+            if params['q'].startswith('33.68'):
+                r.status_code = 200
+                r.json.return_value = self._weatherapi_payload(base_hour, hours_count=2)
+            else:
+                r.status_code = 500
+            return r
+
+        mock_get.side_effect = side_effect
+        enrich_routes_with_weather([route], departure_dt=dep_dt)
+
+        # First coordinate succeeded for hours 0-1, but ETA is hour 2 (outside returned window)
+        self.assertEqual(route['checkpoints'][0]['weather_status'], 'unavailable')
+        self.assertEqual(route['checkpoints'][0]['weather_forecast'][0]['weather_status'], 'available')
+        # Second coordinate failed with HTTP 500
+        self.assertEqual(route['checkpoints'][1]['weather_status'], 'unavailable')
+        self.assertIn('500', route['checkpoints'][1]['weather_unavailable_reason'])

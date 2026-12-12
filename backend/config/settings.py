@@ -137,9 +137,10 @@ CACHES = {
     }
 }
 
+WEATHER_API_PROVIDER = os.getenv('WEATHER_API_PROVIDER', 'weatherapi').strip().lower()
 WEATHER_API_BASE_URL = os.getenv(
     'WEATHER_API_BASE_URL',
-    'https://api.open-meteo.com/v1/forecast',
+    'https://api.weatherapi.com/v1/forecast.json',
 ).strip()
 WEATHER_API_KEY = os.getenv('WEATHER_API_KEY', '').strip()
 

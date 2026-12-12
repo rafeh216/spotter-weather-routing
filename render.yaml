@@ -16,7 +16,9 @@ services:
         sync: false
       - key: CORS_ALLOWED_ORIGINS
         sync: false
+      - key: WEATHER_API_PROVIDER
+        value: weatherapi
       - key: WEATHER_API_BASE_URL
-        value: https://api.open-meteo.com/v1/forecast
+        value: https://api.weatherapi.com/v1/forecast.json
       - key: WEATHER_API_KEY
         sync: false

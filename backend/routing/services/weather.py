@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import logging
 import math
@@ -9,8 +10,10 @@ import requests
 logger = logging.getLogger(__name__)
 
 DEFAULT_OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast'
+DEFAULT_WEATHERAPI_URL = 'https://api.weatherapi.com/v1/forecast.json'
 WEATHER_TIMEOUT_SECONDS = 20
 BATCH_SIZE = 50
+WEATHERAPI_MAX_WORKERS = 6
 MAX_RETRIES = 1
 RETRY_DELAY_SECONDS = 1.0
 INTER_BATCH_DELAY_SECONDS = 0.15
@@ -71,11 +74,30 @@ def _nearest_utc_hour_key(iso_datetime_str):
     return rounded.strftime('%Y-%m-%dT%H:00'), rounded.isoformat()
 
 
-def _coord_cache_key(lat, lon, forecast_days):
-    return f'open_meteo:v1:{lat}:{lon}:{forecast_days}'
+def _coord_cache_key(provider, lat, lon, days):
+    return f'{provider}:v1:{lat}:{lon}:{days}'
 
 
-def _compute_required_forecast_days(routes, departure_dt):
+def _get_weather_provider():
+    configured = getattr(settings, 'WEATHER_API_PROVIDER', 'weatherapi') or 'weatherapi'
+    return configured.strip().lower()
+
+
+def _get_weather_api_url(provider):
+    configured = (getattr(settings, 'WEATHER_API_BASE_URL', '') or '').strip()
+    if provider == 'weatherapi':
+        if not configured or 'open-meteo.com' in configured:
+            return DEFAULT_WEATHERAPI_URL
+        return configured
+    return configured or DEFAULT_OPEN_METEO_URL
+
+
+def _get_weather_api_key():
+    configured = getattr(settings, 'WEATHER_API_KEY', '') or ''
+    return configured.strip()
+
+
+def _compute_required_forecast_days(routes, departure_dt, max_days=16):
     now_utc = datetime.now(timezone.utc)
     max_target_utc = now_utc
 
@@ -104,7 +126,7 @@ def _compute_required_forecast_days(routes, departure_dt):
                 max_target_utc = arr_utc
 
     days_needed = math.ceil((max_target_utc - now_utc).total_seconds() / 86400) + 1
-    return max(1, min(16, days_needed))
+    return max(1, min(max_days, days_needed))
 
 
 def _is_daily_quota_error(response_text):
@@ -115,20 +137,140 @@ def _is_daily_quota_error(response_text):
     )
 
 
-def _get_weather_api_url():
-    configured = getattr(settings, 'WEATHER_API_BASE_URL', '') or ''
-    return configured.strip() or DEFAULT_OPEN_METEO_URL
+def _normalize_weatherapi_payload(payload):
+    forecast_days = ((payload or {}).get('forecast') or {}).get('forecastday') or []
+    times = []
+    wind_values = []
+    precip_values = []
+    rain_values = []
+    snow_values = []
+
+    for day_item in forecast_days:
+        for hour_item in day_item.get('hour') or []:
+            epoch = hour_item.get('time_epoch')
+            if epoch is not None:
+                dt_utc = datetime.fromtimestamp(int(epoch), tz=timezone.utc)
+                hour_key = dt_utc.strftime('%Y-%m-%dT%H:00')
+            else:
+                raw_time = (hour_item.get('time') or '').strip()
+                if not raw_time:
+                    continue
+                hour_key = raw_time.replace(' ', 'T')
+
+            wind_mph = hour_item.get('wind_mph')
+            if wind_mph is None and hour_item.get('wind_kph') is not None:
+                wind_mph = float(hour_item['wind_kph']) * 0.621371
+
+            precip_in = hour_item.get('precip_in')
+            if precip_in is None and hour_item.get('precip_mm') is not None:
+                precip_in = float(hour_item['precip_mm']) / 25.4
+
+            condition_text = (
+                (hour_item.get('condition') or {}).get('text') or ''
+            ).lower()
+            is_snow = (
+                hour_item.get('will_it_snow') == 1
+                or 'snow' in condition_text
+                or 'blizzard' in condition_text
+                or 'sleet' in condition_text
+            )
+
+            if hour_item.get('snow_cm') is not None:
+                snow_in = float(hour_item['snow_cm']) / 2.54
+                rain_in = precip_in if precip_in is not None else 0.0
+            elif precip_in is None:
+                snow_in = None
+                rain_in = None
+            elif is_snow:
+                snow_in = float(precip_in)
+                rain_in = 0.0
+            else:
+                rain_in = float(precip_in)
+                snow_in = 0.0
+
+            times.append(hour_key)
+            wind_values.append(float(wind_mph) if wind_mph is not None else None)
+            precip_values.append(float(precip_in) if precip_in is not None else None)
+            rain_values.append(float(rain_in) if rain_in is not None else None)
+            snow_values.append(float(snow_in) if snow_in is not None else None)
+
+    return {
+        'hourly_units': {
+            'wind_speed_10m': 'mph',
+            'precipitation': 'inch',
+            'rain': 'inch',
+            'snowfall': 'inch',
+        },
+        'hourly': {
+            'time': times,
+            'wind_speed_10m': wind_values,
+            'precipitation': precip_values,
+            'rain': rain_values,
+            'snowfall': snow_values,
+        },
+    }
 
 
-def _get_weather_api_key():
-    configured = getattr(settings, 'WEATHER_API_KEY', '') or ''
-    return configured.strip()
+def _fetch_weatherapi_point(coord, days, api_url, api_key):
+    lat, lon = coord
+    try:
+        response = requests.get(
+            api_url,
+            params={
+                'key': api_key,
+                'q': f'{lat},{lon}',
+                'days': days,
+                'aqi': 'no',
+                'alerts': 'no',
+            },
+            timeout=WEATHER_TIMEOUT_SECONDS,
+        )
+    except requests.Timeout:
+        logger.warning('WeatherAPI request timed out for (%s, %s)', lat, lon)
+        return None, 'Weather service timed out while contacting WeatherAPI.'
+    except requests.RequestException as exc:
+        logger.warning(
+            'WeatherAPI request failed for (%s, %s): %s',
+            lat,
+            lon,
+            type(exc).__name__,
+        )
+        return None, 'Unable to reach WeatherAPI service.'
+
+    if response.status_code in (401, 403):
+        logger.warning('WeatherAPI authentication failed with HTTP %d', response.status_code)
+        return None, 'WeatherAPI authentication failed. Verify WEATHER_API_KEY on the server.'
+
+    if response.status_code == 429:
+        logger.warning('WeatherAPI HTTP 429 rate/quota limit exceeded')
+        return None, 'WeatherAPI request limit exceeded. Weather data is temporarily unavailable.'
+
+    if response.status_code != 200:
+        logger.warning('WeatherAPI returned HTTP %d for (%s, %s)', response.status_code, lat, lon)
+        return None, f'WeatherAPI service returned HTTP {response.status_code}.'
+
+    try:
+        payload = response.json()
+    except ValueError:
+        logger.warning('WeatherAPI returned invalid JSON for (%s, %s)', lat, lon)
+        return None, 'WeatherAPI returned an invalid JSON response.'
+
+    if isinstance(payload, dict) and payload.get('error'):
+        err_msg = (payload['error'] or {}).get('message') or 'WeatherAPI rejected the forecast request.'
+        logger.warning('WeatherAPI error response: %s', err_msg)
+        return None, err_msg
+
+    normalized = _normalize_weatherapi_payload(payload)
+    if not normalized['hourly']['time']:
+        return None, 'No hourly forecast timestamps were returned by WeatherAPI.'
+
+    return normalized, None
 
 
 def _fetch_open_meteo_batch(coords_batch, forecast_days=16):
     latitudes = ','.join(str(lat) for lat, _ in coords_batch)
     longitudes = ','.join(str(lon) for _, lon in coords_batch)
-    api_url = _get_weather_api_url()
+    api_url = _get_weather_api_url('open_meteo')
     api_key = _get_weather_api_key()
 
     params = {
@@ -267,11 +409,11 @@ def _build_hourly_lookup(forecast_item):
     hourly = forecast_item.get('hourly')
     units = forecast_item.get('hourly_units') or {}
     if not isinstance(hourly, dict):
-        return None, None, 'Open-Meteo response did not include hourly forecast data.'
+        return None, None, 'Weather response did not include hourly forecast data.'
 
     times = hourly.get('time') or []
     if not times:
-        return None, None, 'No hourly forecast timestamps were returned by Open-Meteo.'
+        return None, None, 'No hourly forecast timestamps were returned.'
 
     time_index = {t: idx for idx, t in enumerate(times)}
     return {'hourly': hourly, 'units': units, 'time_index': time_index}, units, None
@@ -280,7 +422,7 @@ def _build_hourly_lookup(forecast_item):
 def _extract_metrics_at_key(lookup, hour_key):
     idx = lookup['time_index'].get(hour_key)
     if idx is None:
-        return None, 'Estimated time is outside Open-Meteo available forecast window.'
+        return None, 'Estimated time is outside the provider available forecast window.'
 
     hourly = lookup['hourly']
     units = lookup['units']
@@ -390,25 +532,37 @@ def _extract_48h_series(forecast_item, departure_dt, error_reason=None):
     return series
 
 
-def enrich_routes_with_weather(routes, departure_dt=None):
-    forecast_days = _compute_required_forecast_days(routes, departure_dt)
-    coord_cache = {}
-    uncached_coords = []
+def _populate_weatherapi_cache(uncached_coords, forecast_days, coord_cache, batch_errors):
+    api_key = _get_weather_api_key()
+    if not api_key or api_key == 'your-weatherapi-key':
+        logger.warning('WEATHER_API_KEY is missing for WeatherAPI provider.')
+        for key in uncached_coords:
+            batch_errors[key] = 'WeatherAPI key is not configured on the server.'
+        return
 
-    for route in routes:
-        for cp in route.get('checkpoints', []):
-            key = (round(cp['latitude'], 2), round(cp['longitude'], 2))
-            if key in coord_cache:
-                continue
-
-            cached_item = cache.get(_coord_cache_key(key[0], key[1], forecast_days))
-            if cached_item is not None:
-                coord_cache[key] = cached_item
+    api_url = _get_weather_api_url('weatherapi')
+    with ThreadPoolExecutor(max_workers=WEATHERAPI_MAX_WORKERS) as executor:
+        futures = {
+            executor.submit(
+                _fetch_weatherapi_point, key, forecast_days, api_url, api_key
+            ): key
+            for key in uncached_coords
+        }
+        for future in as_completed(futures):
+            key = futures[future]
+            item, error_reason = future.result()
+            if error_reason:
+                batch_errors[key] = error_reason
             else:
-                coord_cache[key] = None
-                uncached_coords.append(key)
+                coord_cache[key] = item
+                cache.set(
+                    _coord_cache_key('weatherapi', key[0], key[1], forecast_days),
+                    item,
+                    timeout=CACHE_TTL_SECONDS,
+                )
 
-    batch_errors = {}
+
+def _populate_open_meteo_cache(uncached_coords, forecast_days, coord_cache, batch_errors):
     batches = [
         uncached_coords[start:start + BATCH_SIZE]
         for start in range(0, len(uncached_coords), BATCH_SIZE)
@@ -436,10 +590,47 @@ def enrich_routes_with_weather(routes, departure_dt=None):
             for key, item in zip(batch, items):
                 coord_cache[key] = item
                 cache.set(
-                    _coord_cache_key(key[0], key[1], forecast_days),
+                    _coord_cache_key('open_meteo', key[0], key[1], forecast_days),
                     item,
                     timeout=CACHE_TTL_SECONDS,
                 )
+
+
+def enrich_routes_with_weather(routes, departure_dt=None):
+    provider = _get_weather_provider()
+    max_days = 3 if provider == 'weatherapi' else 16
+    forecast_days = _compute_required_forecast_days(
+        routes, departure_dt, max_days=max_days
+    )
+
+    coord_cache = {}
+    uncached_coords = []
+
+    for route in routes:
+        for cp in route.get('checkpoints', []):
+            key = (round(cp['latitude'], 2), round(cp['longitude'], 2))
+            if key in coord_cache:
+                continue
+
+            cached_item = cache.get(
+                _coord_cache_key(provider, key[0], key[1], forecast_days)
+            )
+            if cached_item is not None:
+                coord_cache[key] = cached_item
+            else:
+                coord_cache[key] = None
+                uncached_coords.append(key)
+
+    batch_errors = {}
+    if uncached_coords:
+        if provider == 'weatherapi':
+            _populate_weatherapi_cache(
+                uncached_coords, forecast_days, coord_cache, batch_errors
+            )
+        else:
+            _populate_open_meteo_cache(
+                uncached_coords, forecast_days, coord_cache, batch_errors
+            )
 
     for route in routes:
         enriched_checkpoints = []
